@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Dwarka Billiards</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    body { -webkit-tap-highlight-color: transparent; background:#09090b; color:#f4f4f5; }
+    .tabular { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="min-h-screen font-sans">
+  <div id="app" class="max-w-md mx-auto min-h-screen flex flex-col"></div>
+
+  <script>
+    const SUPABASE_URL = "https://qhgiklpthcfmnnpfhjrzp.supabase.co";
+    const SUPABASE_KEY = "sb_publishable_Uk2xBcKfauuj2k8WQenTiQ_icWHVzBp";
+    const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    const params = new URLSearchParams(location.search);
+    const isOwnerMode = params.get("owner") === "1";
+    const qrTokenParam = params.get("t") || "qr-01";
+
+    let state = {
+      rateCards: [],
+      menuItems: [],
+      tables: [],
+      sessions: [],
+      sessionItems: [],
+      ownerTab: "live", // live | rates | menu
+      selectedSection: null,
+      selectedGameType: null,
+      tableLabelInput: "",
+      activeSessionId: localStorage.getItem("dwarka_session_" + qrTokenParam) || null,
+      now: Date.now(),
+      loading: true,
+      error: null
+    };
+
+    const rupee = n => "₹" + Math.round(Number(n || 0));
+    const fmtDuration = (ms) => {
+      const s = Math.max(0, Math.floor(ms / 1000));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const sec = s % 60;
+      const p = x => String(x).padStart(2, "0");
+      return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+    };
+
+    function calcTableFee(session, endMs) {
+      if (!session.started_at) return 0;
+      const startMs = new Date(session.started_at).getTime();
+      const mins = Math.max(0, (endMs - startMs) / 60000);
+      const card = state.rateCards.find(r =>
+        r.section === session.section &&
+        r.environment === session.environment &&
+        r.game_type === session.game_type
+      );
+      const minMins = card ? card.min_minutes : 15;
+      const billMins = Math.max(mins, mins > 0 ? minMins : 0);
+      return (billMins / 60) * Number(session.applied_hourly_rate || 0);
+    }
+
+    function getSessionAddons(sessionId) {
+      return state.sessionItems.filter(i => i.session_id === sessionId);
+    }
+
+    function sumAddons(sessionId) {
+      return getSessionAddons(sessionId).reduce((acc, i) => acc + Number(i.unit_price) * i.quantity, 0);
+    }
+
+    function getRate(section, env, gameType) {
+      const c = state.rateCards.find(r => r.section === section && r.environment === env && r.game_type === gameType);
+      return c ? Number(c.hourly_rate) : 0;
+    }
+
+    async function loadAll() {
+      try {
+        const [rc, mi, tb, se, si] = await Promise.all([
+          db.from("rate_cards").select("*").order("section").order("game_type"),
+          db.from("menu_items").select("*").order("name"),
+          db.from("tables").select("*").order("qr_token"),
+          db.from("sessions").select("*").neq("status", "CLOSED_PAID").order("requested_at", { ascending: false }),
+          db.from("session_items").select("*").order("added_at", { ascending: true })
+        ]);
+        if (rc.error) throw rc.error;
+        state.rateCards = rc.data || [];
+        state.menuItems = mi.data || [];
+        state.tables = tb.data || [];
+        state.sessions = se.data || [];
+        state.sessionItems = si.data || [];
+        state.error = null;
+      } catch (e) {
+        state.error = e.message || String(e);
+      } finally {
+        state.loading = false;
+        render();
+      }
+    }
+
+    function subscribeRealtime() {
+      db.channel("dwarka-live")
+        .on("postgres_changes", { event: "*", schema: "public", table: "sessions" }, () => loadAll())
+        .on("postgres_changes", { event: "*", schema: "public", table: "session_items" }, () => loadAll())
+        .on("postgres_changes", { event: "*", schema: "public", table: "rate_cards" }, () => loadAll())
+        .on("postgres_changes", { event: "*", schema: "public", table: "menu_items" }, () => loadAll())
+        .subscribe();
+    }
+
+    // ---------- PLAYER ACTIONS ----------
+    async function requestStart(section, environment, gameType) {
+      const rate = getRate(section, environment, gameType);
+      const table = state.tables.find(t => t.qr_token === qrTokenParam);
+      const label = state.tableLabelInput.trim() || (table?.label || qrTokenParam.toUpperCase());
+
+      const { data, error } = await db.from("sessions").insert({
+        table_id: table ? table.id : null,
+        table_label: label,
+        section,
+        environment,
+        game_type: gameType,
+        applied_hourly_rate: rate,
+        status: "PENDING_OWNER_START"
+      }).select().single();
+
+      if (error) return alert("Error: " + error.message);
+      state.activeSessionId = data.id;
+      localStorage.setItem("dwarka_session_" + qrTokenParam, data.id);
+      await loadAll();
+    }
+
+    async function requestEnd(sessionId) {
+      const { error } = await db.from("sessions").update({
+        status: "END_REQUESTED",
+        end_requested_at: new Date().toISOString()
+      }).eq("id", sessionId);
+      if (error) return alert("Error: " + error.message);
+      await loadAll();
+    }
+
+    function clearLocalSession() {
+      localStorage.removeItem("dwarka_session_" + qrTokenParam);
+      state.activeSessionId = null;
+      state.selectedSection = null;
+      state.selectedGameType = null;
+      state.tableLabelInput = "";
+      render();
+    }
+
+    // ---------- OWNER ACTIONS ----------
+    async function ownerApproveStart(sessionId) {
+      const { error } = await db.from("sessions").update({
+        status: "ACTIVE",
+        started_at: new Date().toISOString()
+      }).eq("id", sessionId);
+      if (error) return alert(error.message);
+      await loadAll();
+    }
+
+    async function ownerSwitchTier(sessionId, value) {
+      const [sectionStr, env, gameType] = value.split("|");
+      const section = Number(sectionStr);
+      const rate = getRate(section, env, gameType);
+      const { error } = await db.from("sessions").update({
+        section, environment: env, game_type: gameType, applied_hourly_rate: rate
+      }).eq("id", sessionId);
+      if (error) return alert(error.message);
+      await loadAll();
+    }
+
+    async function ownerAddItem(sessionId, itemId) {
+      const item = state.menuItems.find(m => m.id === itemId);
+      if (!item) return;
+      const existing = state.sessionItems.find(si => si.session_id === sessionId && si.menu_item_id === itemId);
+      if (existing) {
+        await db.from("session_items").update({ quantity: existing.quantity + 1 }).eq("id", existing.id);
+      } else {
+        await db.from("session_items").insert({
+          session_id: sessionId,
+          menu_item_id: item.id,
+          item_name: item.name,
+          unit_price: item.price,
+          quantity: 1
+        });
+      }
+      await loadAll();
+    }
+
+    async function ownerEndSession(sessionId) {
+      const s = state.sessions.find(x => x.id === sessionId);
+      if (!s) return;
+      const endIso = new Date().toISOString();
+      const endMs = new Date(endIso).getTime();
+      const tableFee = Math.round(calcTableFee(s, endMs));
+      const addonFee = Math.round(sumAddons(sessionId));
+      const { error } = await db.from("sessions").update({
+        status: "ENDED_UNPAID",
+        ended_at: endIso,
+        table_fee: tableFee,
+        addon_fee: addonFee,
+        total_fee: tableFee + addonFee
+      }).eq("id", sessionId);
+      if (error) return alert(error.message);
+      await loadAll();
+    }
+
+    async function ownerMarkPaid(sessionId) {
+      const { error } = await db.from("sessions").update({ status: "CLOSED_PAID" }).eq("id", sessionId);
+      if (error) return alert(error.message);
+      await loadAll();
+    }
+
+    async function updateRate(id, val) {
+      const num = Number(val);
+      if (isNaN(num) || num < 0) return;
+      await db.from("rate_cards").update({ hourly_rate: num }).eq("id", id);
+      await loadAll();
+    }
+
+    async function updateMenuPrice(id, val) {
+      const num = Number(val);
+      if (isNaN(num) || num < 0) return;
+      await db.from("menu_items").update({ price: num }).eq("id", id);
+      await loadAll();
+    }
+
+    // ---------- RENDER ----------
+    function renderHeader() {
+      return `
+        <header class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/90 sticky top-0 z-10">
+          <div>
+            <h1 class="text-base font-bold tracking-tight text-emerald-400">Dwarka Billiards</h1>
+            <p class="text-[11px] text-zinc-400">${isOwnerMode ? "Owner Counter Dashboard" : "Table QR: " + qrTokenParam.toUpperCase()}</p>
+          </div>
+          <a href="${isOwnerMode ? "?t=" + qrTokenParam : "?owner=1"}"
+             class="text-[11px] px-2.5 py-1.5 rounded-lg border border-zinc-700 text-zinc-300 hover:bg-zinc-800">
+            ${isOwnerMode ? "Player View" : "Owner View"}
+          </a>
+        </header>
+      `;
+    }
+
+    function renderPlayer() {
+      const session = state.sessions.find(s => s.id === state.activeSessionId);
+      if (session) {
+        const addons = getSessionAddons(session.id);
+        const addonTotal = sumAddons(session.id);
+
+        if (session.status === "PENDING_OWNER_START") {
+          return `
+            <div class="p-5 flex-1 flex flex-col justify-center text-center gap-4">
+              <div class="w-12 h-12 mx-auto rounded-full bg-amber-500/15 text-amber-400 flex items-center justify-center text-2xl">⏳</div>
+              <h2 class="text-xl font-bold">Waiting for Owner Approval</h2>
+              <p class="text-sm text-zinc-400">
+                Section ${session.section} · ${session.environment} · ${session.game_type}<br/>
+                Rate: <strong class="text-zinc-200">${rupee(session.applied_hourly_rate)}/hr</strong>
+              </p>
+              <p class="text-xs text-zinc-500">Your timer will start automatically as soon as the counter approves.</p>
+            </div>
+          `;
+        }
+
+        if (session.status === "ACTIVE" || session.status === "END_REQUESTED") {
+          const elapsed = state.now - new Date(session.started_at).getTime();
+          const estTable = Math.round(calcTableFee(session, state.now));
+          return `
+            <div class="p-4 flex-1 flex flex-col gap-4">
+              <div class="rounded-2xl bg-zinc-900 border border-zinc-800 p-5 text-center">
+                <div class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full ${session.status === "END_REQUESTED" ? "bg-amber-500/15 text-amber-400" : "bg-emerald-500/15 text-emerald-400"}">
+                  <span class="w-2 h-2 rounded-full ${session.status === "END_REQUESTED" ? "bg-amber-400" : "bg-emerald-400 animate-pulse"}"></span>
+                  ${session.status === "END_REQUESTED" ? "End Requested — Waiting for Owner" : "Session Live"}
+                </div>
+                <div class="text-5xl font-bold tabular mt-4 tracking-tight">${fmtDuration(elapsed)}</div>
+                <p class="text-xs text-zinc-400 mt-2">
+                  Section ${session.section} · ${session.environment} · ${session.game_type} · ${rupee(session.applied_hourly_rate)}/hr
+                </p>
+              </div>
+
+              <div class="rounded-2xl bg-zinc-900 border border-zinc-800 p-4">
+                <div class="flex justify-between text-sm mb-2">
+                  <span class="text-zinc-400">Estimated Table Fee</span>
+                  <span class="font-semibold tabular">${rupee(estTable)}</span>
+                </div>
+                <div class="border-t border-zinc-800 my-2 pt-2">
+                  <p class="text-xs font-semibold text-zinc-400 uppercase mb-2">Fridge / Add-Ons</p>
+                  ${addons.length === 0 ? `<p class="text-xs text-zinc-500">No items added yet.</p>` : addons.map(a => `
+                    <div class="flex justify-between text-sm py-1">
+                      <span>${a.item_name} × ${a.quantity}</span>
+                      <span class="tabular">${rupee(a.unit_price * a.quantity)}</span>
+                    </div>
+                  `).join("")}
+                </div>
+                <div class="border-t border-zinc-800 mt-2 pt-2 flex justify-between font-bold text-base">
+                  <span>Running Total</span>
+                  <span class="text-emerald-400 tabular">${rupee(estTable + addonTotal)}</span>
+                </div>
+              </div>
+
+              ${session.status === "ACTIVE" ? `
+                <button onclick="requestEnd('${session.id}')"
+                  class="mt-auto w-full py-4 rounded-xl bg-rose-600 hover:bg-rose-500 font-bold text-white shadow-lg">
+                  Request End Session
+                </button>
+              ` : `
+                <div class="mt-auto rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-center text-sm text-amber-300">
+                  End request sent to the counter. Final bill will appear once the owner approves.
+                </div>
+              `}
+            </div>
+          `;
+        }
+
+        if (session.status === "ENDED_UNPAID") {
+          const dur = new Date(session.ended_at).getTime() - new Date(session.started_at).getTime();
+          return `
+            <div class="p-4 flex-1 flex flex-col gap-4">
+              <div class="rounded-2xl bg-zinc-900 border border-emerald-500/40 p-5">
+                <p class="text-xs text-emerald-400 font-semibold uppercase tracking-wide">Final Bill</p>
+                <div class="text-4xl font-bold tabular mt-1">${rupee(session.total_fee)}</div>
+                <p class="text-xs text-zinc-400 mt-1">
+                  Played ${fmtDuration(dur)} · Section ${session.section} (${session.environment} · ${session.game_type})
+                </p>
+
+                <div class="border-t border-zinc-800 mt-4 pt-3 space-y-1.5 text-sm">
+                  <div class="flex justify-between">
+                    <span class="text-zinc-400">Table Charge</span>
+                    <span class="tabular">${rupee(session.table_fee)}</span>
+                  </div>
+                  ${addons.map(a => `
+                    <div class="flex justify-between">
+                      <span class="text-zinc-400">${a.item_name} × ${a.quantity}</span>
+                      <span class="tabular">${rupee(a.unit_price * a.quantity)}</span>
+                    </div>
+                  `).join("")}
+                </div>
+              </div>
+
+              <div class="rounded-2xl bg-emerald-500/15 border border-emerald-500/40 p-4 text-center">
+                <p class="text-base font-bold text-emerald-300">Please pay the bill at the counter</p>
+                <p class="text-xs text-zinc-300 mt-1">Show this screen to the owner to settle by cash or counter QR.</p>
+              </div>
+
+              <button onclick="clearLocalSession()"
+                class="mt-auto w-full py-3 rounded-xl border border-zinc-700 text-sm text-zinc-300">
+                Done / Start New Session
+              </button>
+            </div>
+          `;
+        }
+      }
+
+      // Section-first picker
+      const configuredTable = state.tables.find(t => t.qr_token === qrTokenParam && t.is_configured);
+      if (configuredTable) {
+        const rate = getRate(configuredTable.section, configuredTable.environment, configuredTable.game_type);
+        return `
+          <div class="p-5 flex-1 flex flex-col justify-center gap-4">
+            <div class="rounded-2xl bg-zinc-900 border border-zinc-800 p-5 text-center">
+              <p class="text-xs text-zinc-400">Table Detected</p>
+              <h2 class="text-xl font-bold mt-1">${configuredTable.label || configuredTable.qr_token}</h2>
+              <p class="text-sm text-emerald-400 mt-1">Section ${configuredTable.section} · ${configuredTable.environment} · ${configuredTable.game_type}</p>
+              <p class="text-sm text-zinc-300 mt-2">Rate: ${rupee(rate)}/hr</p>
+            </div>
+            <button onclick="requestStart(${configuredTable.section}, '${configuredTable.environment}', '${configuredTable.game_type}')"
+              class="w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-bold text-white">
+              Request Start Session
+            </button>
+          </div>
+        `;
+      }
+
+      if (!state.selectedSection) {
+        return `
+          <div class="p-4 flex-1 flex flex-col gap-3">
+            <h2 class="text-lg font-bold mt-2">Which section are you in?</h2>
+            <p class="text-xs text-zinc-400">Pick your section to load the right table rate automatically.</p>
+
+            <button onclick="state.selectedSection=1; render()"
+              class="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-emerald-500 text-left">
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-base">Section 1</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">AC</span>
+              </div>
+              <p class="text-xs text-zinc-400 mt-1">Big Snooker · ${rupee(getRate(1, "AC", "Big Snooker"))}/hr</p>
+            </button>
+
+            <button onclick="state.selectedSection=2; render()"
+              class="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-emerald-500 text-left">
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-base">Section 2</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">Non-AC</span>
+              </div>
+              <p class="text-xs text-zinc-400 mt-1">Small Snooker or 8-Ball Pool</p>
+            </button>
+
+            <button onclick="state.selectedSection=3; render()"
+              class="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-emerald-500 text-left">
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-base">Section 3</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">Non-AC</span>
+              </div>
+              <p class="text-xs text-zinc-400 mt-1">Big Snooker · ${rupee(getRate(3, "Non-AC", "Big Snooker"))}/hr</p>
+            </button>
+          </div>
+        `;
+      }
+
+      if (state.selectedSection === 2 && !state.selectedGameType) {
+        return `
+          <div class="p-4 flex-1 flex flex-col gap-3">
+            <button onclick="state.selectedSection=null; render()" class="text-xs text-zinc-400 self-start">← Back</button>
+            <h2 class="text-lg font-bold">Section 2 (Non-AC) — Choose Game</h2>
+            <button onclick="state.selectedGameType='Small Snooker'; render()"
+              class="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-emerald-500 text-left">
+              <div class="font-bold">Small Snooker</div>
+              <div class="text-xs text-zinc-400 mt-1">${rupee(getRate(2, "Non-AC", "Small Snooker"))}/hr</div>
+            </button>
+            <button onclick="state.selectedGameType='8-Ball Pool'; render()"
+              class="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-emerald-500 text-left">
+              <div class="font-bold">8-Ball Pool</div>
+              <div class="text-xs text-zinc-400 mt-1">${rupee(getRate(2, "Non-AC", "8-Ball Pool"))}/hr</div>
+            </button>
+          </div>
+        `;
+      }
+
+      const env = state.selectedSection === 1 ? "AC" : "Non-AC";
+      const gameType = state.selectedSection === 2 ? state.selectedGameType : "Big Snooker";
+      const rate = getRate(state.selectedSection, env, gameType);
+
+      return `
+        <div class="p-4 flex-1 flex flex-col gap-4">
+          <button onclick="if(state.selectedSection===2){state.selectedGameType=null;}else{state.selectedSection=null;} render()"
+            class="text-xs text-zinc-400 self-start">← Back</button>
+
+          <div class="rounded-2xl bg-zinc-900 border border-zinc-800 p-5">
+            <p class="text-xs text-zinc-400 uppercase font-semibold">Confirm Table</p>
+            <h2 class="text-xl font-bold mt-1">Section ${state.selectedSection} · ${env}</h2>
+            <p class="text-base text-emerald-400 font-semibold">${gameType}</p>
+            <p class="text-sm text-zinc-300 mt-2">Rate: <strong class="tabular">${rupee(rate)}/hr</strong></p>
+
+            <label class="block text-xs text-zinc-400 mt-4 mb-1">Table number (optional)</label>
+            <input type="text" placeholder="e.g. Table 2" value="${state.tableLabelInput}"
+              oninput="state.tableLabelInput=this.value"
+              class="w-full px-3 py-2.5 rounded-xl bg-zinc-950 border border-zinc-700 text-sm outline-none focus:border-emerald-500" />
+          </div>
+
+          <button onclick="requestStart(${state.selectedSection}, '${env}', '${gameType}')"
+            class="mt-auto w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-bold text-white shadow-lg">
+            Request Start Session
+          </button>
+        </div>
+      `;
+    }
+
+    function renderOwner() {
+      const tabs = `
+        <div class="px-4 pt-3 flex gap-2 border-b border-zinc-800">
+          ${["live", "rates", "menu"].map(t => `
+            <button onclick="state.ownerTab='${t}'; render()"
+              class="px-3 py-2 text-xs font-semibold capitalize border-b-2 ${state.ownerTab === t ? "border-emerald-400 text-emerald-400" : "border-transparent text-zinc-400"}">
+              ${t === "live" ? "Live (" + state.sessions.length + ")" : t === "rates" ? "Rate Chart" : "Fridge Menu"}
+            </button>
+          `).join("")}
+        </div>
+      `;
+
+      if (state.ownerTab === "rates") {
+        return tabs + `
+          <div class="p-4 space-y-3">
+            <p class="text-xs text-zinc-400">Edit hourly rates anytime. Changes apply to new sessions immediately.</p>
+            ${state.rateCards.map(r => `
+              <div class="rounded-xl bg-zinc-900 border border-zinc-800 p-3 flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-sm font-semibold">Section ${r.section} · ${r.environment}</div>
+                  <div class="text-xs text-zinc-400">${r.game_type}</div>
+                </div>
+                <div class="flex items-center gap-1">
+                  <span class="text-xs text-zinc-400">₹</span>
+                  <input type="number" value="${r.hourly_rate}" onchange="updateRate('${r.id}', this.value)"
+                    class="w-20 px-2 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm text-right tabular" />
+                  <span class="text-xs text-zinc-500">/hr</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }
+
+      if (state.ownerTab === "menu") {
+        return tabs + `
+          <div class="p-4 space-y-3">
+            <p class="text-xs text-zinc-400">Edit fridge item prices.</p>
+            ${state.menuItems.map(m => `
+              <div class="rounded-xl bg-zinc-900 border border-zinc-800 p-3 flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-sm font-semibold">${m.name}</div>
+                  <div class="text-xs text-zinc-400">${m.category}</div>
+                </div>
+                <div class="flex items-center gap-1">
+                  <span class="text-xs text-zinc-400">₹</span>
+                  <input type="number" value="${m.price}" onchange="updateMenuPrice('${m.id}', this.value)"
+                    class="w-20 px-2 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm text-right tabular" />
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }
+
+      const tierOptions = state.rateCards.map(r => {
+        const val = `${r.section}|${r.environment}|${r.game_type}`;
+        return { val, label: `S${r.section} · ${r.environment} · ${r.game_type} (${rupee(r.hourly_rate)}/hr)` };
+      });
+
+      return tabs + `
+        <div class="p-4 space-y-3 flex-1">
+          ${state.sessions.length === 0 ? `
+            <div class="rounded-2xl bg-zinc-900 border border-zinc-800 p-8 text-center text-sm text-zinc-400">
+              No active tables right now.<br/>Scan a QR in Player View to test.
+            </div>
+          ` : state.sessions.map(s => {
+            const addons = getSessionAddons(s.id);
+            const addonTotal = sumAddons(s.id);
+            const isPending = s.status === "PENDING_OWNER_START";
+            const isEndReq = s.status === "END_REQUESTED";
+            const isUnpaid = s.status === "ENDED_UNPAID";
+            const elapsed = s.started_at ? (isUnpaid ? new Date(s.ended_at).getTime() : state.now) - new Date(s.started_at).getTime() : 0;
+            const tableFee = isUnpaid ? Number(s.table_fee) : Math.round(calcTableFee(s, state.now));
+            const total = isUnpaid ? Number(s.total_fee) : tableFee + addonTotal;
+
+            return `
+              <div class="rounded-2xl bg-zinc-900 border ${isEndReq ? "border-rose-500/60" : isPending ? "border-amber-500/60" : isUnpaid ? "border-emerald-500/60" : "border-zinc-800"} p-4 space-y-3">
+                <div class="flex justify-between items-start gap-2">
+                  <div>
+                    <div class="flex items-center gap-2">
+                      <span class="font-bold text-base">${s.table_label || "Table"}</span>
+                      <span class="text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                        isPending ? "bg-amber-500/20 text-amber-300" :
+                        isEndReq ? "bg-rose-500/20 text-rose-300" :
+                        isUnpaid ? "bg-emerald-500/20 text-emerald-300" :
+                        "bg-sky-500/20 text-sky-300"
+                      }">${s.status.replaceAll("_", " ")}</span>
+                    </div>
+                    <p class="text-xs text-zinc-400 mt-0.5">S${s.section} · ${s.environment} · ${s.game_type} · ${rupee(s.applied_hourly_rate)}/hr</p>
+                  </div>
+                  <div class="text-right">
+                    <div class="font-bold tabular text-lg text-emerald-400">${rupee(total)}</div>
+                    ${s.started_at ? `<div class="text-xs text-zinc-400 tabular">${fmtDuration(elapsed)}</div>` : ""}
+                  </div>
+                </div>
+
+                ${!isUnpaid ? `
+                  <select onchange="ownerSwitchTier('${s.id}', this.value)"
+                    class="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-300">
+                    ${tierOptions.map(o => `<option value="${o.val}" ${o.val === `${s.section}|${s.environment}|${s.game_type}` ? "selected" : ""}>${o.label}</option>`).join("")}
+                  </select>
+                ` : ""}
+
+                ${addons.length > 0 ? `
+                  <div class="text-xs text-zinc-300 bg-zinc-950 rounded-lg p-2 space-y-1">
+                    ${addons.map(a => `<div class="flex justify-between"><span>${a.item_name} × ${a.quantity}</span><span class="tabular">${rupee(a.unit_price * a.quantity)}</span></div>`).join("")}
+                  </div>
+                ` : ""}
+
+                ${(s.status === "ACTIVE" || isEndReq) ? `
+                  <div class="flex flex-wrap gap-1.5">
+                    ${state.menuItems.map(m => `
+                      <button onclick="ownerAddItem('${s.id}', '${m.id}')"
+                        class="text-[11px] px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200">
+                        + ${m.name} (${rupee(m.price)})
+                      </button>
+                    `).join("")}
+                  </div>
+                ` : ""}
+
+                <div class="flex gap-2">
+                  ${isPending ? `
+                    <button onclick="ownerApproveStart('${s.id}')"
+                      class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-bold">
+                      Approve & Start Timer
+                    </button>
+                  ` : ""}
+                  ${(s.status === "ACTIVE" || isEndReq) ? `
+                    <button onclick="ownerEndSession('${s.id}')"
+                      class="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-sm font-bold">
+                      ${isEndReq ? "Approve End & Show Bill" : "End Session & Show Bill"}
+                    </button>
+                  ` : ""}
+                  ${isUnpaid ? `
+                    <button onclick="ownerMarkPaid('${s.id}')"
+                      class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-bold">
+                      Mark Paid & Free Table
+                    </button>
+                  ` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    function render() {
+      const root = document.getElementById("app");
+      if (state.loading) {
+        root.innerHTML = renderHeader() + `<div class="p-8 text-center text-sm text-zinc-400">Connecting to Dwarka Billiards…</div>`;
+        return;
+      }
+      if (state.error) {
+        root.innerHTML = renderHeader() + `<div class="p-6 text-sm text-rose-400">Error: ${state.error}</div>`;
+        return;
+      }
+      root.innerHTML = renderHeader() + (isOwnerMode ? renderOwner() : renderPlayer());
+    }
+
+    loadAll();
+    subscribeRealtime();
+    setInterval(() => {
+      state.now = Date.now();
+      if (state.sessions.some(s => s.status === "ACTIVE" || s.status === "END_REQUESTED")) {
+        render();
+      }
+    }, 1000);
+  </script>
+</body>
+</html>
