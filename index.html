@@ -483,6 +483,9 @@
       if (!state.ownerAuthed) return ownerPinHtml();
 
       const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
+      const hasLiveSessions = liveSessions.length > 0;
+
+      const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
       const paidSessions = state.sessions
         .filter(s => s.status === "CLOSED_PAID")
         .sort((a, b) => new Date(b.ended_at || b.requested_at) - new Date(a.ended_at || a.requested_at));
@@ -522,17 +525,21 @@
       }
 
       if (state.ownerTab === "rates") {
-        return tabs + `<div class="body">${state.rateCards.map(r => {
-          const val = state.draftRates[r.id] !== undefined ? state.draftRates[r.id] : r.hourly_rate;
-          return `<div class="card row">
-            <div><strong>S${r.section} ${r.environment}</strong><div class="muted">${r.game_type}</div></div>
-            <div style="display:flex;gap:6px;align-items:center">
-              <input id="rate-${r.id}" style="width:92px" type="number" value="${val}" oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
-              <button class="chip" onclick="commitRate('${r.id}',document.getElementById('rate-${r.id}')?.value ?? '${val}')">Save</button>
-            </div>
-          </div>`;
-        }).join("")}</div>`;
-      }
+     const banner = hasLiveSessions
+       ? `<div class="card card-warn muted">Rate cards are locked while tables are active. Finish and mark all live sessions paid to edit rates.</div>`
+       : "";
+     return tabs + `<div class="body">${banner}${state.rateCards.map(r => {
+       const val = state.draftRates[r.id] !== undefined ? state.draftRates[r.id] : r.hourly_rate;
+       const perMin = (Number(val || 0) / 60).toFixed(2);
+       return `<div class="card row">
+         <div><strong>S${r.section} ${r.environment}</strong><div class="muted">${r.game_type} · ₹${perMin}/min</div></div>
+         <div style="display:flex;gap:6px;align-items:center">
+           <input id="rate-${r.id}" style="width:92px" type="number" value="${val}" ${hasLiveSessions ? "disabled" : ""} oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
+           <button class="chip" ${hasLiveSessions ? "disabled" : ""} onclick="commitRate('${r.id}',document.getElementById('rate-${r.id}')?.value ?? '${val}')">Save</button>
+         </div>
+       </div>`;
+     }).join("")}</div>`;
+   }
 
       if (state.ownerTab === "menu") {
         return tabs + `<div class="body">${state.menuItems.map(m => {
