@@ -349,9 +349,9 @@ module.exports = async function (context, req) {
       return;
     }
 
-if (req.method === "POST" && action === "update_rate") {
+    if (req.method === "POST" && action === "update_rate") {
       if (!requireOwner(context, req)) return;
-  
+
       const { resources: openSessions } = await db.container("sessions").items
         .query("SELECT VALUE COUNT(1) FROM c WHERE c.status != 'CLOSED_PAID'")
         .fetchAll();
