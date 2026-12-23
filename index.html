@@ -64,6 +64,7 @@
       transition: transform 0.08s ease, opacity 0.15s ease;
     }
     .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.65; cursor: not-allowed; }
     .btn-green { background: linear-gradient(180deg, #10b981, #059669); }
     .btn-red { background: linear-gradient(180deg, #f43f5e, #e11d48); }
     .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); padding: 10px 12px; }
@@ -167,7 +168,7 @@
       return h;
     }
 
-    async function apiPost(action, payload) {
+    async function apiPost(action, payload, { clearPinOn401 = true } = {}) {
       const res = await fetch(`${API_BASE}?action=${encodeURIComponent(action)}`, {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
@@ -176,10 +177,11 @@
       const data = await res.json();
       if (res.status === 401) {
         state.ownerAuthed = false;
-        state.ownerPin = "";
-        sessionStorage.removeItem("dwarka_owner_pin");
+        if (clearPinOn401) {
+          state.ownerPin = "";
+          sessionStorage.removeItem("dwarka_owner_pin");
+        }
         state.pinError = data.error || "Incorrect PIN";
-        render();
         throw new Error(state.pinError);
       }
       if (!res.ok) throw new Error(data.error || "API error");
@@ -205,29 +207,31 @@
         state.error = e.message || String(e);
       } finally {
         state.loading = false;
-        const onPinScreen = isOwnerMode && !state.ownerAuthed;
-        const activePinInput = document.activeElement?.id === "pinInput";
-        if (!onPinScreen || (!activePinInput && !document.getElementById("pinInput"))) {
-          render();
-        }
+        render();
       }
     }
 
     async function submitOwnerPin(ev) {
       ev.preventDefault();
       const input = document.getElementById("pinInput");
+      const btn = document.getElementById("pinSubmitBtn");
       const pin = (input?.value || "").trim();
       if (!pin) return;
       state.ownerPin = pin;
       state.pinError = "";
+      if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
       try {
-        await apiPost("verify_pin", {});
+        await apiPost("verify_pin", {}, { clearPinOn401: false });
         sessionStorage.setItem("dwarka_owner_pin", pin);
         state.ownerAuthed = true;
         await loadAll();
       } catch (e) {
         state.pinError = "Wrong PIN. Try again.";
-        render();
+        const errEl = document.getElementById("pinError");
+        if (errEl) errEl.textContent = state.pinError;
+        if (input) { input.focus(); input.select(); }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Unlock Dashboard"; }
       }
     }
 
@@ -235,6 +239,7 @@
       sessionStorage.removeItem("dwarka_owner_pin");
       state.ownerPin = "";
       state.ownerAuthed = false;
+      state.pinError = "";
       render();
     }
 
@@ -249,10 +254,7 @@
         await loadAll();
       } catch (e) { alert(e.message); }
     }
-    async function requestEnd(id) {
-      await apiPost("request_end", { id });
-      await loadAll();
-    }
+    async function requestEnd(id) { await apiPost("request_end", { id }); await loadAll(); }
     function clearLocalSession() {
       localStorage.removeItem("dwarka_session_" + (qrTokenParam || "generic"));
       state.activeSessionId = null;
@@ -302,8 +304,8 @@
               <div class="muted">Enter your 4-digit counter PIN to manage tables, bills, and rates.</div>
             </div>
             <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Enter PIN" autocomplete="off" required />
-            ${state.pinError ? `<div class="err">${state.pinError}</div>` : ""}
-            <button class="btn btn-green" type="submit">Unlock Dashboard</button>
+            <div id="pinError" class="err">${state.pinError || ""}</div>
+            <button id="pinSubmitBtn" class="btn btn-green" type="submit">Unlock Dashboard</button>
           </form>
         </div>`;
     }
@@ -487,6 +489,11 @@
       const root = document.getElementById("app");
       if (state.loading) { root.innerHTML = headerHtml() + `<div class="body"><div class="card muted">Connecting…</div></div>`; return; }
       if (state.error) { root.innerHTML = headerHtml() + `<div class="body"><div class="card err">${state.error}</div></div>`; return; }
+      if (isOwnerMode && !state.ownerAuthed && document.getElementById("pinInput")) {
+        const errEl = document.getElementById("pinError");
+        if (errEl) errEl.textContent = state.pinError || "";
+        return;
+      }
       root.innerHTML = headerHtml() + (isOwnerMode ? ownerHtml() : playerHtml());
     }
 
