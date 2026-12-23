@@ -105,10 +105,12 @@
       background: #1b2823; color: #e2f5ec; border: 1px solid var(--border);
       border-radius: 9px; padding: 7px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
     }
+    .chip:disabled { opacity: 0.5; cursor: not-allowed; }
     input, select {
       width: 100%; padding: 10px 12px; border-radius: 12px;
       border: 1px solid var(--border); background: #0a0f0d; color: var(--text); font-size: 14px;
     }
+    input:disabled { opacity: 0.5; cursor: not-allowed; }
     .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
     .stat { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px 10px; text-align: center; }
     .stat strong { display: block; font-size: 17px; color: #34d399; margin-top: 2px; }
@@ -312,7 +314,10 @@
         await loadAll({ forceRender: true });
       } catch (e) { alert(e.message); }
     }
-    async function requestEnd(id) { await apiPost("request_end", { id }); await loadAll({ forceRender: true }); }
+    async function requestEnd(id) {
+      try { await apiPost("request_end", { id }); await loadAll({ forceRender: true }); }
+      catch (e) { alert(e.message); }
+    }
     function clearLocalSession() {
       localStorage.removeItem("dwarka_session_" + (qrTokenParam || "generic"));
       state.activeSessionId = null;
@@ -321,36 +326,51 @@
       state.tableLabelInput = qrTokenParam ? qrTokenParam.toUpperCase() : "";
       render();
     }
-    async function ownerApproveStart(id) { await apiPost("approve_start", { id }); await loadAll({ forceRender: true }); }
+    async function ownerApproveStart(id) {
+      try { await apiPost("approve_start", { id }); await loadAll({ forceRender: true }); }
+      catch (e) { alert(e.message); }
+    }
     async function ownerSwitchTier(id, val) {
       state.openSelectId = null;
-      const [s, environment, game_type] = val.split("|");
-      await apiPost("switch_tier", { id, section: Number(s), environment, game_type });
-      await loadAll({ forceRender: true });
+      try {
+        const [s, environment, game_type] = val.split("|");
+        await apiPost("switch_tier", { id, section: Number(s), environment, game_type });
+        await loadAll({ forceRender: true });
+      } catch (e) { alert(e.message); }
     }
     async function ownerAddItem(session_id, menu_item_id) {
-      await apiPost("add_item", { session_id, menu_item_id });
-      await loadAll({ forceRender: true });
+      try { await apiPost("add_item", { session_id, menu_item_id }); await loadAll({ forceRender: true }); }
+      catch (e) { alert(e.message); }
     }
-    async function ownerEndSession(id) { await apiPost("end_session", { id }); await loadAll({ forceRender: true }); }
-    async function ownerMarkPaid(id) { await apiPost("mark_paid", { id }); await loadAll({ forceRender: true }); }
+    async function ownerEndSession(id) {
+      try { await apiPost("end_session", { id }); await loadAll({ forceRender: true }); }
+      catch (e) { alert(e.message); }
+    }
+    async function ownerMarkPaid(id) {
+      try { await apiPost("mark_paid", { id }); await loadAll({ forceRender: true }); }
+      catch (e) { alert(e.message); }
+    }
 
     function setDraftRate(id, val) { state.draftRates[id] = val; }
     async function commitRate(id, val) {
       const num = Number(val);
       if (!Number.isFinite(num) || num <= 0) return;
-      await apiPost("update_rate", { id, hourly_rate: num });
-      delete state.draftRates[id];
-      await loadAll({ forceRender: true });
+      try {
+        await apiPost("update_rate", { id, hourly_rate: num });
+        delete state.draftRates[id];
+        await loadAll({ forceRender: true });
+      } catch (e) { alert(e.message); }
     }
 
     function setDraftMenuPrice(id, val) { state.draftMenuPrices[id] = val; }
     async function commitMenuPrice(id, val) {
       const num = Number(val);
       if (!Number.isFinite(num) || num < 0) return;
-      await apiPost("update_menu_price", { id, price: num });
-      delete state.draftMenuPrices[id];
-      await loadAll({ forceRender: true });
+      try {
+        await apiPost("update_menu_price", { id, price: num });
+        delete state.draftMenuPrices[id];
+        await loadAll({ forceRender: true });
+      } catch (e) { alert(e.message); }
     }
 
     function headerHtml() {
@@ -484,8 +504,6 @@
 
       const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
       const hasLiveSessions = liveSessions.length > 0;
-
-      const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
       const paidSessions = state.sessions
         .filter(s => s.status === "CLOSED_PAID")
         .sort((a, b) => new Date(b.ended_at || b.requested_at) - new Date(a.ended_at || a.requested_at));
@@ -525,21 +543,21 @@
       }
 
       if (state.ownerTab === "rates") {
-     const banner = hasLiveSessions
-       ? `<div class="card card-warn muted">Rate cards are locked while tables are active. Finish and mark all live sessions paid to edit rates.</div>`
-       : "";
-     return tabs + `<div class="body">${banner}${state.rateCards.map(r => {
-       const val = state.draftRates[r.id] !== undefined ? state.draftRates[r.id] : r.hourly_rate;
-       const perMin = (Number(val || 0) / 60).toFixed(2);
-       return `<div class="card row">
-         <div><strong>S${r.section} ${r.environment}</strong><div class="muted">${r.game_type} · ₹${perMin}/min</div></div>
-         <div style="display:flex;gap:6px;align-items:center">
-           <input id="rate-${r.id}" style="width:92px" type="number" value="${val}" ${hasLiveSessions ? "disabled" : ""} oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
-           <button class="chip" ${hasLiveSessions ? "disabled" : ""} onclick="commitRate('${r.id}',document.getElementById('rate-${r.id}')?.value ?? '${val}')">Save</button>
-         </div>
-       </div>`;
-     }).join("")}</div>`;
-   }
+        const banner = hasLiveSessions
+          ? `<div class="card card-warn muted">Rate cards are locked while tables are active. Finish and mark all live sessions paid to edit rates.</div>`
+          : "";
+        return tabs + `<div class="body">${banner}${state.rateCards.map(r => {
+          const val = state.draftRates[r.id] !== undefined ? state.draftRates[r.id] : r.hourly_rate;
+          const perMin = (Number(val || 0) / 60).toFixed(2);
+          return `<div class="card row">
+            <div><strong>S${r.section} ${r.environment}</strong><div class="muted">${r.game_type} · ₹${perMin}/min</div></div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input id="rate-${r.id}" style="width:92px" type="number" value="${val}" ${hasLiveSessions ? "disabled" : ""} oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
+              <button class="chip" ${hasLiveSessions ? "disabled" : ""} onclick="commitRate('${r.id}',document.getElementById('rate-${r.id}')?.value ?? '${val}')">Save</button>
+            </div>
+          </div>`;
+        }).join("")}</div>`;
+      }
 
       if (state.ownerTab === "menu") {
         return tabs + `<div class="body">${state.menuItems.map(m => {
