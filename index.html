@@ -499,7 +499,7 @@
       </div>`;
     }
 
-    function ownerHtml() {
+function ownerHtml() {
       if (!state.ownerAuthed) return ownerPinHtml();
 
       const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
