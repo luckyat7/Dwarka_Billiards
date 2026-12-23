@@ -1,6 +1,13 @@
 const { CosmosClient } = require("@azure/cosmos");
 const crypto = require("crypto");
 
+const ALLOWED_ORIGIN = "https://luckyat7.github.io";
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+  "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type"
+};
+
 let client;
 function getDb() {
   if (!client) {
@@ -10,6 +17,17 @@ function getDb() {
     });
   }
   return client.database("dwarka");
+}
+
+function sendJson(context, status, body) {
+  context.res = {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...CORS_HEADERS
+    },
+    body
+  };
 }
 
 const DEFAULT_RATES = [
@@ -40,6 +58,14 @@ async function ensureSeeded(db) {
 }
 
 module.exports = async function (context, req) {
+  if (req.method === "OPTIONS") {
+    context.res = {
+      status: 204,
+      headers: CORS_HEADERS
+    };
+    return;
+  }
+
   const db = getDb();
   const action = (req.query.action || (req.body && req.body.action) || "").toLowerCase();
 
@@ -54,17 +80,13 @@ module.exports = async function (context, req) {
         db.container("session_items").items.query("SELECT * FROM c").fetchAll()
       ]);
       const sessions = (se.resources || []).sort((a, b) => new Date(b.requested_at) - new Date(a.requested_at));
-      context.res = {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-        body: {
-          rateCards: rc.resources || [],
-          menuItems: mi.resources || [],
-          tables: tb.resources || [],
-          sessions,
-          sessionItems: si.resources || []
-        }
-      };
+      sendJson(context, 200, {
+        rateCards: rc.resources || [],
+        menuItems: mi.resources || [],
+        tables: tb.resources || [],
+        sessions,
+        sessionItems: si.resources || []
+      });
       return;
     }
 
@@ -89,17 +111,20 @@ module.exports = async function (context, req) {
         total_fee: 0
       };
       await db.container("sessions").items.create(doc);
-      context.res = { status: 200, body: doc };
+      sendJson(context, 200, doc);
       return;
     }
 
     if (req.method === "POST" && action === "update_session") {
       const c = db.container("sessions");
       const { resource: existing } = await c.item(body.id, body.id).read();
-      if (!existing) { context.res = { status: 404, body: { error: "Session not found" } }; return; }
+      if (!existing) {
+        sendJson(context, 404, { error: "Session not found" });
+        return;
+      }
       const updated = { ...existing, ...body.patch, id: existing.id };
       await c.items.upsert(updated);
-      context.res = { status: 200, body: updated };
+      sendJson(context, 200, updated);
       return;
     }
 
@@ -107,14 +132,17 @@ module.exports = async function (context, req) {
       const c = db.container("session_items");
       const { resources } = await c.items.query({
         query: "SELECT * FROM c WHERE c.session_id = @sid AND c.menu_item_id = @mid",
-        parameters: [{ name: "@sid", value: body.session_id }, { name: "@mid", value: body.menu_item_id }]
+        parameters: [
+          { name: "@sid", value: body.session_id },
+          { name: "@mid", value: body.menu_item_id }
+        ]
       }).fetchAll();
 
       if (resources.length > 0) {
         const item = resources[0];
         item.quantity += 1;
         await c.items.upsert(item);
-        context.res = { status: 200, body: item };
+        sendJson(context, 200, item);
       } else {
         const doc = {
           id: crypto.randomUUID(),
@@ -126,7 +154,7 @@ module.exports = async function (context, req) {
           added_at: new Date().toISOString()
         };
         await c.items.create(doc);
-        context.res = { status: 200, body: doc };
+        sendJson(context, 200, doc);
       }
       return;
     }
@@ -134,23 +162,31 @@ module.exports = async function (context, req) {
     if (req.method === "POST" && action === "update_rate") {
       const c = db.container("rate_cards");
       const { resource: existing } = await c.item(body.id, body.id).read();
+      if (!existing) {
+        sendJson(context, 404, { error: "Rate card not found" });
+        return;
+      }
       existing.hourly_rate = Number(body.hourly_rate);
       await c.items.upsert(existing);
-      context.res = { status: 200, body: existing };
+      sendJson(context, 200, existing);
       return;
     }
 
     if (req.method === "POST" && action === "update_menu_price") {
       const c = db.container("menu_items");
       const { resource: existing } = await c.item(body.id, body.id).read();
+      if (!existing) {
+        sendJson(context, 404, { error: "Menu item not found" });
+        return;
+      }
       existing.price = Number(body.price);
       await c.items.upsert(existing);
-      context.res = { status: 200, body: existing };
+      sendJson(context, 200, existing);
       return;
     }
 
-    context.res = { status: 400, body: { error: "Unknown action: " + action } };
+    sendJson(context, 400, { error: "Unknown action: " + action });
   } catch (err) {
-    context.res = { status: 500, body: { error: err.message || String(err) } };
+    sendJson(context, 500, { error: err.message || String(err) });
   }
 };
