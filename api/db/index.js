@@ -5,7 +5,7 @@ const ALLOWED_ORIGIN = "https://luckyat7.github.io";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
   "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Headers": "Content-Type,x-owner-pin"
 };
 
 let client;
@@ -28,6 +28,28 @@ function sendJson(context, status, body) {
     },
     body
   };
+}
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ""));
+  const bufB = Buffer.from(String(b || ""));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isOwnerAuthed(req) {
+  const expected = process.env.OWNER_PIN || "";
+  if (!expected) return false;
+  const provided = req.headers["x-owner-pin"] || req.headers["X-Owner-Pin"] || "";
+  return timingSafeEqualStr(provided, expected);
+}
+
+function requireOwner(context, req) {
+  if (!isOwnerAuthed(req)) {
+    sendJson(context, 401, { error: "Invalid or missing Owner PIN" });
+    return false;
+  }
+  return true;
 }
 
 const DEFAULT_RATES = [
@@ -57,50 +79,97 @@ async function ensureSeeded(db) {
   }
 }
 
+async function readItemOrNull(container, id) {
+  try {
+    const { resource } = await container.item(id, id).read();
+    return resource || null;
+  } catch (e) {
+    if (e.code === 404) return null;
+    throw e;
+  }
+}
+
 module.exports = async function (context, req) {
   if (req.method === "OPTIONS") {
-    context.res = {
-      status: 204,
-      headers: CORS_HEADERS
-    };
+    context.res = { status: 204, headers: CORS_HEADERS };
     return;
   }
 
   const db = getDb();
-  const action = (req.query.action || (req.body && req.body.action) || "").toLowerCase();
+  const body = req.body || {};
+  const action = String(req.query.action || body.action || "").toLowerCase();
 
   try {
+    // Public load: players only see active sessions; owner with valid PIN sees full history
     if (req.method === "GET" && action === "load") {
       await ensureSeeded(db);
+      const owner = isOwnerAuthed(req);
+      const sessionQuery = owner
+        ? "SELECT * FROM c"
+        : "SELECT * FROM c WHERE c.status != 'CLOSED_PAID'";
+
       const [rc, mi, tb, se, si] = await Promise.all([
         db.container("rate_cards").items.query("SELECT * FROM c").fetchAll(),
         db.container("menu_items").items.query("SELECT * FROM c").fetchAll(),
         db.container("tables").items.query("SELECT * FROM c").fetchAll(),
-        db.container("sessions").items.query("SELECT * FROM c").fetchAll(),
+        db.container("sessions").items.query(sessionQuery).fetchAll(),
         db.container("session_items").items.query("SELECT * FROM c").fetchAll()
       ]);
-      const sessions = (se.resources || []).sort((a, b) => new Date(b.requested_at) - new Date(a.requested_at));
+
+      const sessions = (se.resources || []).sort(
+        (a, b) => new Date(b.requested_at) - new Date(a.requested_at)
+      );
       sendJson(context, 200, {
         rateCards: rc.resources || [],
         menuItems: mi.resources || [],
         tables: tb.resources || [],
         sessions,
-        sessionItems: si.resources || []
+        sessionItems: si.resources || [],
+        isOwner: owner
       });
       return;
     }
 
-    const body = req.body || {};
+    // Verify Owner PIN explicitly
+    if (req.method === "POST" && action === "verify_pin") {
+      if (!requireOwner(context, req)) return;
+      sendJson(context, 200, { ok: true });
+      return;
+    }
 
+    // Player: Start a session (rate looked up server-side)
     if (req.method === "POST" && action === "start_session") {
-      const id = crypto.randomUUID();
+      const section = Number(body.section);
+      const environment = String(body.environment || "").trim();
+      const game_type = String(body.game_type || "").trim();
+      const table_label = String(body.table_label || "Table").trim().slice(0, 40);
+
+      if (![1, 2, 3].includes(section) || !["AC", "Non-AC"].includes(environment) || !game_type) {
+        sendJson(context, 400, { error: "Invalid section, environment, or game type" });
+        return;
+      }
+
+      const { resources: rates } = await db.container("rate_cards").items.query({
+        query: "SELECT * FROM c WHERE c.section = @s AND c.environment = @e AND c.game_type = @g",
+        parameters: [
+          { name: "@s", value: section },
+          { name: "@e", value: environment },
+          { name: "@g", value: game_type }
+        ]
+      }).fetchAll();
+
+      if (rates.length === 0) {
+        sendJson(context, 400, { error: "Matching rate card not found" });
+        return;
+      }
+
       const doc = {
-        id,
-        table_label: body.table_label || "Table",
-        section: Number(body.section),
-        environment: body.environment,
-        game_type: body.game_type,
-        applied_hourly_rate: Number(body.applied_hourly_rate || 0),
+        id: crypto.randomUUID(),
+        table_label,
+        section,
+        environment,
+        game_type,
+        applied_hourly_rate: Number(rates[0].hourly_rate),
         status: "PENDING_OWNER_START",
         requested_at: new Date().toISOString(),
         started_at: null,
@@ -115,41 +184,104 @@ module.exports = async function (context, req) {
       return;
     }
 
-    if (req.method === "POST" && action === "update_session") {
+    // Player: Request to end an active session (freezes clock server-side)
+    if (req.method === "POST" && action === "request_end") {
+      const id = String(body.id || "").trim();
+      if (!id) { sendJson(context, 400, { error: "Missing session id" }); return; }
+
       const c = db.container("sessions");
-      const { resource: existing } = await c.item(body.id, body.id).read();
-      if (!existing) {
-        sendJson(context, 404, { error: "Session not found" });
+      const existing = await readItemOrNull(c, id);
+      if (!existing) { sendJson(context, 404, { error: "Session not found" }); return; }
+      if (existing.status !== "ACTIVE") {
+        sendJson(context, 400, { error: "Session is not active" });
         return;
       }
-      const updated = { ...existing, ...body.patch, id: existing.id };
+      const updated = {
+        ...existing,
+        status: "END_REQUESTED",
+        end_requested_at: new Date().toISOString()
+      };
+      await c.items.upsert(updated);
+      sendJson(context, 200, updated);
+      return;
+    }
+
+    // --- OWNER-ONLY ACTIONS BELOW ---
+
+    if (req.method === "POST" && action === "approve_start") {
+      if (!requireOwner(context, req)) return;
+      const c = db.container("sessions");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Session not found" }); return; }
+      if (existing.status !== "PENDING_OWNER_START") {
+        sendJson(context, 400, { error: "Session is not pending start" });
+        return;
+      }
+      const updated = { ...existing, status: "ACTIVE", started_at: new Date().toISOString() };
+      await c.items.upsert(updated);
+      sendJson(context, 200, updated);
+      return;
+    }
+
+    if (req.method === "POST" && action === "switch_tier") {
+      if (!requireOwner(context, req)) return;
+      const section = Number(body.section);
+      const environment = String(body.environment || "").trim();
+      const game_type = String(body.game_type || "").trim();
+      const c = db.container("sessions");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Session not found" }); return; }
+
+      const { resources: rates } = await db.container("rate_cards").items.query({
+        query: "SELECT * FROM c WHERE c.section = @s AND c.environment = @e AND c.game_type = @g",
+        parameters: [
+          { name: "@s", value: section },
+          { name: "@e", value: environment },
+          { name: "@g", value: game_type }
+        ]
+      }).fetchAll();
+      if (rates.length === 0) { sendJson(context, 400, { error: "Rate card not found" }); return; }
+
+      const updated = {
+        ...existing,
+        section,
+        environment,
+        game_type,
+        applied_hourly_rate: Number(rates[0].hourly_rate)
+      };
       await c.items.upsert(updated);
       sendJson(context, 200, updated);
       return;
     }
 
     if (req.method === "POST" && action === "add_item") {
+      if (!requireOwner(context, req)) return;
+      const sessionId = String(body.session_id || "").trim();
+      const menuItemId = String(body.menu_item_id || "").trim();
+      const menuItem = await readItemOrNull(db.container("menu_items"), menuItemId);
+      if (!menuItem) { sendJson(context, 404, { error: "Menu item not found" }); return; }
+
       const c = db.container("session_items");
       const { resources } = await c.items.query({
         query: "SELECT * FROM c WHERE c.session_id = @sid AND c.menu_item_id = @mid",
         parameters: [
-          { name: "@sid", value: body.session_id },
-          { name: "@mid", value: body.menu_item_id }
+          { name: "@sid", value: sessionId },
+          { name: "@mid", value: menuItemId }
         ]
       }).fetchAll();
 
       if (resources.length > 0) {
         const item = resources[0];
-        item.quantity += 1;
+        item.quantity = Number(item.quantity || 0) + 1;
         await c.items.upsert(item);
         sendJson(context, 200, item);
       } else {
         const doc = {
           id: crypto.randomUUID(),
-          session_id: body.session_id,
-          menu_item_id: body.menu_item_id,
-          item_name: body.item_name,
-          unit_price: Number(body.unit_price),
+          session_id: sessionId,
+          menu_item_id: menuItem.id,
+          item_name: menuItem.name,
+          unit_price: Number(menuItem.price),
           quantity: 1,
           added_at: new Date().toISOString()
         };
@@ -159,27 +291,91 @@ module.exports = async function (context, req) {
       return;
     }
 
-    if (req.method === "POST" && action === "update_rate") {
-      const c = db.container("rate_cards");
-      const { resource: existing } = await c.item(body.id, body.id).read();
-      if (!existing) {
-        sendJson(context, 404, { error: "Rate card not found" });
+    if (req.method === "POST" && action === "end_session") {
+      if (!requireOwner(context, req)) return;
+      const c = db.container("sessions");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Session not found" }); return; }
+      if (!["ACTIVE", "END_REQUESTED"].includes(existing.status)) {
+        sendJson(context, 400, { error: "Session cannot be ended from status " + existing.status });
         return;
       }
-      existing.hourly_rate = Number(body.hourly_rate);
+
+      const ended_at = existing.end_requested_at || new Date().toISOString();
+      const { resources: rates } = await db.container("rate_cards").items.query({
+        query: "SELECT * FROM c WHERE c.section = @s AND c.environment = @e AND c.game_type = @g",
+        parameters: [
+          { name: "@s", value: existing.section },
+          { name: "@e", value: existing.environment },
+          { name: "@g", value: existing.game_type }
+        ]
+      }).fetchAll();
+      const minMinutes = rates.length > 0 ? Number(rates[0].min_minutes ?? 15) : 15;
+      const mins = existing.started_at
+        ? Math.max(0, (new Date(ended_at).getTime() - new Date(existing.started_at).getTime()) / 60000)
+        : 0;
+      const billMins = mins > 0 ? Math.max(mins, minMinutes) : 0;
+      const table_fee = Math.round((billMins / 60) * Number(existing.applied_hourly_rate || 0));
+
+      const { resources: addons } = await db.container("session_items").items.query({
+        query: "SELECT * FROM c WHERE c.session_id = @sid",
+        parameters: [{ name: "@sid", value: existing.id }]
+      }).fetchAll();
+      const addon_fee = Math.round(
+        (addons || []).reduce((acc, item) => acc + Number(item.unit_price) * Number(item.quantity), 0)
+      );
+
+      const updated = {
+        ...existing,
+        status: "ENDED_UNPAID",
+        ended_at,
+        table_fee,
+        addon_fee,
+        total_fee: table_fee + addon_fee
+      };
+      await c.items.upsert(updated);
+      sendJson(context, 200, updated);
+      return;
+    }
+
+    if (req.method === "POST" && action === "mark_paid") {
+      if (!requireOwner(context, req)) return;
+      const c = db.container("sessions");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Session not found" }); return; }
+      const updated = { ...existing, status: "CLOSED_PAID" };
+      await c.items.upsert(updated);
+      sendJson(context, 200, updated);
+      return;
+    }
+
+    if (req.method === "POST" && action === "update_rate") {
+      if (!requireOwner(context, req)) return;
+      const hourly_rate = Number(body.hourly_rate);
+      if (!Number.isFinite(hourly_rate) || hourly_rate <= 0 || hourly_rate > 10000) {
+        sendJson(context, 400, { error: "Invalid hourly rate" });
+        return;
+      }
+      const c = db.container("rate_cards");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Rate card not found" }); return; }
+      existing.hourly_rate = hourly_rate;
       await c.items.upsert(existing);
       sendJson(context, 200, existing);
       return;
     }
 
     if (req.method === "POST" && action === "update_menu_price") {
-      const c = db.container("menu_items");
-      const { resource: existing } = await c.item(body.id, body.id).read();
-      if (!existing) {
-        sendJson(context, 404, { error: "Menu item not found" });
+      if (!requireOwner(context, req)) return;
+      const price = Number(body.price);
+      if (!Number.isFinite(price) || price < 0 || price > 5000) {
+        sendJson(context, 400, { error: "Invalid menu price" });
         return;
       }
-      existing.price = Number(body.price);
+      const c = db.container("menu_items");
+      const existing = await readItemOrNull(c, String(body.id || ""));
+      if (!existing) { sendJson(context, 404, { error: "Menu item not found" }); return; }
+      existing.price = price;
       await c.items.upsert(existing);
       sendJson(context, 200, existing);
       return;
