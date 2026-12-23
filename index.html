@@ -205,7 +205,8 @@
         state.error = e.message || String(e);
       } finally {
         state.loading = false;
-        render();
+        const typingPin = isOwnerMode && !state.ownerAuthed && document.activeElement?.id === "pinInput";
+        if (!typingPin) render();
       }
     }
 
@@ -487,8 +488,18 @@
     }
 
     loadAll();
-    setInterval(() => { if (!document.hidden) loadAll(); }, 3000);
-    setInterval(() => { state.now = Date.now(); if (state.sessions.some(s => s.status === "ACTIVE")) render(); }, 1000);
+  
+    setInterval(() => {
+      if (document.hidden) return;
+      if (isOwnerMode && !state.ownerAuthed) return;
+  l    oadAll();
+    }, 3000);
+
+    setInterval(() => {
+      if (isOwnerMode && !state.ownerAuthed) return;
+      state.now = Date.now();
+      if (state.sessions.some(s => s.status === "ACTIVE")) render();
+    }, 1000);
   </script>
 </body>
 </html>
