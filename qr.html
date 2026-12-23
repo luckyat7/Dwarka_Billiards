@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dwarka Billiards — Table QR Codes</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #070a09; color: #f4f7f5; padding: 24px; }
+    .top { display: flex; justify-content: space-between; align-items: center; max-width: 900px; margin: 0 auto 20px; }
+    button { background: #059669; color: #fff; border: 0; padding: 10px 16px; border-radius: 10px; font-weight: 700; cursor: pointer; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; max-width: 900px; margin: 0 auto; }
+    .card { background: #fff; color: #111; border-radius: 16px; padding: 18px; text-align: center; page-break-inside: avoid; }
+    .qr { display: flex; justify-content: center; margin: 12px 0; }
+    .brand { font-weight: 800; font-size: 16px; color: #065f46; }
+    .tbl { font-size: 20px; font-weight: 800; margin-top: 4px; }
+    .meta { font-size: 12px; color: #4b5563; }
+    .scan { font-size: 11px; color: #6b7280; margin-top: 6px; }
+    @media print {
+      body { background: #fff; padding: 10px; }
+      .top { display: none; }
+      .card { border: 1px solid #d1d5db; }
+    }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <h2 style="margin:0;color:#34d399">Dwarka Billiards — Printable QRs</h2>
+      <div style="font-size:13px;color:#8fa39b">Section 1 (2 tables) &amp; Section 3 (5 tables)</div>
+    </div>
+    <button onclick="window.print()">Print QR Cards</button>
+  </div>
+  <div id="grid" class="grid"></div>
+  <script>
+    const BASE = "https://luckyat7.github.io/Dwarka_Billiards/";
+    const TABLES = [
+      { id: "S1-T1", label: "Section 1 · Table 1", meta: "AC · Big Snooker", s: 1, g: "Big Snooker" },
+      { id: "S1-T2", label: "Section 1 · Table 2", meta: "AC · Big Snooker", s: 1, g: "Big Snooker" },
+      { id: "S3-T1", label: "Section 3 · Table 1", meta: "Non-AC · Big Snooker", s: 3, g: "Big Snooker" },
+      { id: "S3-T2", label: "Section 3 · Table 2", meta: "Non-AC · Big Snooker", s: 3, g: "Big Snooker" },
+      { id: "S3-T3", label: "Section 3 · Table 3", meta: "Non-AC · Big Snooker", s: 3, g: "Big Snooker" },
+      { id: "S3-T4", label: "Section 3 · Table 4", meta: "Non-AC · Big Snooker", s: 3, g: "Big Snooker" },
+      { id: "S3-T5", label: "Section 3 · Table 5", meta: "Non-AC · Big Snooker", s: 3, g: "Big Snooker" }
+    ];
+    const grid = document.getElementById("grid");
+    TABLES.forEach(t => {
+      const url = `${BASE}?t=${encodeURIComponent(t.id)}&s=${t.s}&g=${encodeURIComponent(t.g)}`;
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `<div class="brand">DWARKA BILLIARDS</div><div class="tbl">${t.label}</div><div class="meta">${t.meta}</div><div class="qr"></div><div class="scan">Scan to start your table</div>`;
+      grid.appendChild(card);
+      new QRCode(card.querySelector(".qr"), { text: url, width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M });
+    });
+  </script>
+</body>
+</html>
