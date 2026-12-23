@@ -76,7 +76,7 @@ module.exports = async function (context, req) {
         db.container("rate_cards").items.query("SELECT * FROM c").fetchAll(),
         db.container("menu_items").items.query("SELECT * FROM c").fetchAll(),
         db.container("tables").items.query("SELECT * FROM c").fetchAll(),
-        db.container("sessions").items.query("SELECT * FROM c WHERE c.status != 'CLOSED_PAID'").fetchAll(),
+        db.container("sessions").items.query("SELECT * FROM c").fetchAll(),
         db.container("session_items").items.query("SELECT * FROM c").fetchAll()
       ]);
       const sessions = (se.resources || []).sort((a, b) => new Date(b.requested_at) - new Date(a.requested_at));
