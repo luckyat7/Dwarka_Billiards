@@ -133,7 +133,8 @@
       ownerPin: sessionStorage.getItem("dwarka_owner_pin") || "",
       ownerAuthed: false,
       pinError: "",
-      pendingRender: false,
+      lastDataSig: "",
+      openSelectId: null,
       selectedSection: presetSection,
       selectedGameType: presetGame,
       tableLabelInput: qrTokenParam ? qrTokenParam.toUpperCase() : "",
@@ -164,11 +165,23 @@
       return (billMins / 60) * Number(s.applied_hourly_rate || 0);
     };
 
-    function isUserEditingControl() {
+    function isEditingField() {
+      if (state.openSelectId) return true;
       const el = document.activeElement;
       if (!el) return false;
-      const tag = el.tagName;
-      return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+      return el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA";
+    }
+
+    function computeDataSig() {
+      return JSON.stringify({
+        authed: state.ownerAuthed,
+        tab: state.ownerTab,
+        err: state.error,
+        rc: state.rateCards.map(r => [r.id, r.hourly_rate]),
+        mi: state.menuItems.map(m => [m.id, m.price]),
+        se: state.sessions.map(s => [s.id, s.status, s.section, s.environment, s.game_type, s.applied_hourly_rate, s.started_at, s.end_requested_at, s.total_fee]),
+        si: state.sessionItems.map(i => [i.id, i.quantity, i.unit_price])
+      });
     }
 
     function authHeaders(extra = {}) {
@@ -216,7 +229,42 @@
         state.error = e.message || String(e);
       } finally {
         state.loading = false;
-        render({ force: forceRender });
+        const nextSig = computeDataSig();
+        const changed = nextSig !== state.lastDataSig;
+        state.lastDataSig = nextSig;
+        if (forceRender || (changed && !isEditingField())) {
+          render();
+        }
+      }
+    }
+
+    function updateTimersInPlace() {
+      state.now = Date.now();
+      const playerTimer = document.getElementById("player-timer");
+      const playerTotal = document.getElementById("player-total");
+      const playerTableFee = document.getElementById("player-table-fee");
+      const activePlayerSession = state.sessions.find(x => x.id === state.activeSessionId && x.status !== "CLOSED_PAID");
+      if (activePlayerSession && (activePlayerSession.status === "ACTIVE" || activePlayerSession.status === "END_REQUESTED") && activePlayerSession.started_at) {
+        const stopMs = (activePlayerSession.status === "END_REQUESTED" && activePlayerSession.end_requested_at)
+          ? new Date(activePlayerSession.end_requested_at).getTime()
+          : state.now;
+        const est = Math.round(calcTableFee(activePlayerSession, stopMs));
+        const addonTotal = sumAddons(activePlayerSession.id);
+        if (playerTimer) playerTimer.textContent = fmtDuration(stopMs - new Date(activePlayerSession.started_at).getTime());
+        if (playerTableFee) playerTableFee.textContent = rupee(est);
+        if (playerTotal) playerTotal.textContent = rupee(est + addonTotal);
+      }
+
+      for (const s of state.sessions) {
+        if (s.status !== "ACTIVE" && s.status !== "END_REQUESTED") continue;
+        const stopMs = (s.status === "END_REQUESTED" && s.end_requested_at)
+          ? new Date(s.end_requested_at).getTime()
+          : state.now;
+        const total = Math.round(calcTableFee(s, stopMs)) + sumAddons(s.id);
+        const tEl = document.getElementById("owner-timer-" + s.id);
+        const totEl = document.getElementById("owner-total-" + s.id);
+        if (tEl && s.started_at) tEl.textContent = fmtDuration(stopMs - new Date(s.started_at).getTime());
+        if (totEl) totEl.textContent = rupee(total);
       }
     }
 
@@ -250,7 +298,7 @@
       state.ownerPin = "";
       state.ownerAuthed = false;
       state.pinError = "";
-      render({ force: true });
+      render();
     }
 
     async function requestStart(section, environment, game_type) {
@@ -271,10 +319,11 @@
       state.selectedSection = presetSection;
       state.selectedGameType = presetGame;
       state.tableLabelInput = qrTokenParam ? qrTokenParam.toUpperCase() : "";
-      render({ force: true });
+      render();
     }
     async function ownerApproveStart(id) { await apiPost("approve_start", { id }); await loadAll({ forceRender: true }); }
     async function ownerSwitchTier(id, val) {
+      state.openSelectId = null;
       const [s, environment, game_type] = val.split("|");
       await apiPost("switch_tier", { id, section: Number(s), environment, game_type });
       await loadAll({ forceRender: true });
@@ -360,13 +409,13 @@
                 <span class="badge ${s.status === "END_REQUESTED" ? "badge-pending" : "badge-live"}">${s.status === "END_REQUESTED" ? "Timer Frozen" : "Playing Live"}</span>
                 <span class="muted">${s.table_label}</span>
               </div>
-              <div class="timer">${fmtDuration(stopMs - new Date(s.started_at).getTime())}</div>
+              <div id="player-timer" class="timer">${fmtDuration(stopMs - new Date(s.started_at).getTime())}</div>
               <div class="muted" style="text-align:center">Section ${s.section} · ${s.environment} · ${s.game_type} · ${rupee(s.applied_hourly_rate)}/hr</div>
             </div>
             <div class="card">
-              <div class="row"><span>Est. Table</span><span>${rupee(est)}</span></div>
+              <div class="row"><span>Est. Table</span><span id="player-table-fee">${rupee(est)}</span></div>
               ${addons.map(a => `<div class="row"><span>${a.item_name} × ${a.quantity}</span><span>${rupee(a.unit_price * a.quantity)}</span></div>`).join("")}
-              <div class="row" style="border-top:1px solid var(--border);margin-top:6px;padding-top:8px"><strong>Running Total</strong><strong style="color:#34d399;font-size:17px">${rupee(est + addonTotal)}</strong></div>
+              <div class="row" style="border-top:1px solid var(--border);margin-top:6px;padding-top:8px"><strong>Running Total</strong><strong id="player-total" style="color:#34d399;font-size:17px">${rupee(est + addonTotal)}</strong></div>
             </div>
             ${s.status === "ACTIVE"
               ? `<button class="btn btn-red" onclick="requestEnd('${s.id}')">Request End Session</button>`
@@ -390,25 +439,25 @@
       if (!state.selectedSection) {
         return `<div class="body">
           <h3>Which section are you playing in?</h3>
-          <button class="card opt-card" onclick="state.selectedSection=1;state.selectedGameType='Big Snooker';render({force:true})">
+          <button class="card opt-card" onclick="state.selectedSection=1;state.selectedGameType='Big Snooker';render()">
             <div><strong>Section 1 · AC</strong><div class="muted">Big Snooker · ${rupee(getRate(1,"AC","Big Snooker"))}/hr</div></div><span>→</span>
           </button>
-          <button class="card opt-card" onclick="state.selectedSection=2;state.selectedGameType=null;render({force:true})">
+          <button class="card opt-card" onclick="state.selectedSection=2;state.selectedGameType=null;render()">
             <div><strong>Section 2 · Non-AC</strong><div class="muted">Small Snooker or 8-Ball Pool</div></div><span>→</span>
           </button>
-          <button class="card opt-card" onclick="state.selectedSection=3;state.selectedGameType='Big Snooker';render({force:true})">
+          <button class="card opt-card" onclick="state.selectedSection=3;state.selectedGameType='Big Snooker';render()">
             <div><strong>Section 3 · Non-AC</strong><div class="muted">Big Snooker · ${rupee(getRate(3,"Non-AC","Big Snooker"))}/hr</div></div><span>→</span>
           </button>
         </div>`;
       }
       if (state.selectedSection === 2 && !state.selectedGameType) {
         return `<div class="body">
-          <button class="btn btn-ghost" onclick="state.selectedSection=null;render({force:true})">← Back</button>
+          <button class="btn btn-ghost" onclick="state.selectedSection=null;render()">← Back</button>
           <h3>Section 2 · Choose Game</h3>
-          <button class="card opt-card" onclick="state.selectedGameType='Small Snooker';render({force:true})">
+          <button class="card opt-card" onclick="state.selectedGameType='Small Snooker';render()">
             <div><strong>Small Snooker</strong><div class="muted">${rupee(getRate(2,"Non-AC","Small Snooker"))}/hr</div></div><span>→</span>
           </button>
-          <button class="card opt-card" onclick="state.selectedGameType='8-Ball Pool';render({force:true})">
+          <button class="card opt-card" onclick="state.selectedGameType='8-Ball Pool';render()">
             <div><strong>8-Ball Pool</strong><div class="muted">${rupee(getRate(2,"Non-AC","8-Ball Pool"))}/hr</div></div><span>→</span>
           </button>
         </div>`;
@@ -417,7 +466,7 @@
       const game = state.selectedSection === 2 ? state.selectedGameType : "Big Snooker";
       const showBack = !(presetSection && presetGame);
       return `<div class="body">
-        ${showBack ? `<button class="btn btn-ghost" onclick="if(state.selectedSection===2)state.selectedGameType=null;else state.selectedSection=null;render({force:true})">← Back</button>` : ""}
+        ${showBack ? `<button class="btn btn-ghost" onclick="if(state.selectedSection===2)state.selectedGameType=null;else state.selectedSection=null;render()">← Back</button>` : ""}
         <div class="card card-live">
           <span class="badge badge-live">Ready to Start</span>
           <h3 style="margin-top:10px">Section ${state.selectedSection} · ${env}</h3>
@@ -440,10 +489,10 @@
 
       const tabs = `
         <div class="tabs">
-          <button class="tab ${state.ownerTab==='live'?'active':''}" onclick="state.ownerTab='live';render({force:true})">Live (${liveSessions.length})</button>
-          <button class="tab ${state.ownerTab==='history'?'active':''}" onclick="state.ownerTab='history';render({force:true})">History (${paidSessions.length})</button>
-          <button class="tab ${state.ownerTab==='rates'?'active':''}" onclick="state.ownerTab='rates';render({force:true})">Rates</button>
-          <button class="tab ${state.ownerTab==='menu'?'active':''}" onclick="state.ownerTab='menu';render({force:true})">Fridge</button>
+          <button class="tab ${state.ownerTab==='live'?'active':''}" onclick="state.ownerTab='live';render()">Live (${liveSessions.length})</button>
+          <button class="tab ${state.ownerTab==='history'?'active':''}" onclick="state.ownerTab='history';render()">History (${paidSessions.length})</button>
+          <button class="tab ${state.ownerTab==='rates'?'active':''}" onclick="state.ownerTab='rates';render()">Rates</button>
+          <button class="tab ${state.ownerTab==='menu'?'active':''}" onclick="state.ownerTab='menu';render()">Fridge</button>
         </div>`;
 
       if (state.ownerTab === "history") {
@@ -478,10 +527,10 @@
           return `<div class="card row">
             <div><strong>S${r.section} ${r.environment}</strong><div class="muted">${r.game_type}</div></div>
             <div style="display:flex;gap:6px;align-items:center">
-              <input style="width:92px" type="number" value="${val}" oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
+              <input id="rate-${r.id}" style="width:92px" type="number" value="${val}" oninput="setDraftRate('${r.id}',this.value)" onchange="commitRate('${r.id}',this.value)"/>
               <button class="chip" onclick="commitRate('${r.id}',document.getElementById('rate-${r.id}')?.value ?? '${val}')">Save</button>
             </div>
-          </div>`.replace('<input ', `<input id="rate-${r.id}" `);
+          </div>`;
         }).join("")}</div>`;
       }
 
@@ -491,10 +540,10 @@
           return `<div class="card row">
             <div><strong>${m.name}</strong></div>
             <div style="display:flex;gap:6px;align-items:center">
-              <input style="width:92px" type="number" value="${val}" oninput="setDraftMenuPrice('${m.id}',this.value)" onchange="commitMenuPrice('${m.id}',this.value)"/>
+              <input id="menu-${m.id}" style="width:92px" type="number" value="${val}" oninput="setDraftMenuPrice('${m.id}',this.value)" onchange="commitMenuPrice('${m.id}',this.value)"/>
               <button class="chip" onclick="commitMenuPrice('${m.id}',document.getElementById('menu-${m.id}')?.value ?? '${val}')">Save</button>
             </div>
-          </div>`.replace('<input ', `<input id="menu-${m.id}" `);
+          </div>`;
         }).join("")}</div>`;
       }
 
@@ -516,11 +565,11 @@
               <div class="muted">S${s.section} · ${s.environment} · ${s.game_type}${s.status === "END_REQUESTED" ? ` · Frozen ${fmtTime(s.end_requested_at)}` : ""}</div>
             </div>
             <div style="text-align:right">
-              <strong style="font-size:18px">${rupee(total)}</strong>
-              ${timerText ? `<div class="owner-timer">${timerText}</div>` : ""}
+              <strong id="owner-total-${s.id}" style="font-size:18px">${rupee(total)}</strong>
+              ${timerText ? `<div id="owner-timer-${s.id}" class="owner-timer">${timerText}</div>` : ""}
             </div>
           </div>
-          ${!isUnpaid ? `<div><div class="muted" style="margin-bottom:4px">Rate Tier / Section</div><select onchange="ownerSwitchTier('${s.id}',this.value)">${tiers.map(t => `<option value="${t}" ${t===`${s.section}|${s.environment}|${s.game_type}`?"selected":""}>${t.replaceAll("|"," · ")}</option>`).join("")}</select></div>` : ""}
+          ${!isUnpaid ? `<div><div class="muted" style="margin-bottom:4px">Rate Tier / Section</div><select onpointerdown="state.openSelectId='${s.id}'" onfocus="state.openSelectId='${s.id}'" onblur="setTimeout(()=>{if(document.activeElement!==this)state.openSelectId=null;},150)" onchange="ownerSwitchTier('${s.id}',this.value)">${tiers.map(t => `<option value="${t}" ${t===`${s.section}|${s.environment}|${s.game_type}`?"selected":""}>${t.replaceAll("|"," · ")}</option>`).join("")}</select></div>` : ""}
           ${addons.map(a => `<div class="row muted"><span>${a.item_name} × ${a.quantity}</span><span>${rupee(a.unit_price*a.quantity)}</span></div>`).join("")}
           ${!isUnpaid ? `<div class="chips">${state.menuItems.map(m => `<button class="chip" onclick="ownerAddItem('${s.id}','${m.id}')">+ ${m.name} (${rupee(m.price)})</button>`).join("")}</div>` : ""}
           ${s.status === "PENDING_OWNER_START" ? `<button class="btn btn-green" onclick="ownerApproveStart('${s.id}')">Approve & Start Timer</button>` : ""}
@@ -530,48 +579,25 @@
       }).join("")}</div>`;
     }
 
-    function render({ force = false } = {}) {
+    function render() {
       const root = document.getElementById("app");
       if (state.loading) { root.innerHTML = headerHtml() + `<div class="body"><div class="card muted">Connecting…</div></div>`; return; }
       if (state.error) { root.innerHTML = headerHtml() + `<div class="body"><div class="card err">${state.error}</div></div>`; return; }
-
-      if (!force && isUserEditingControl()) {
-        state.pendingRender = true;
-        return;
-      }
-
-      if (isOwnerMode && !state.ownerAuthed && document.getElementById("pinInput") && !force) {
-        const errEl = document.getElementById("pinError");
-        if (errEl) errEl.textContent = state.pinError || "";
-        return;
-      }
-
-      state.pendingRender = false;
       root.innerHTML = headerHtml() + (isOwnerMode ? ownerHtml() : playerHtml());
     }
-
-    document.addEventListener("focusout", (ev) => {
-      if (!state.pendingRender) return;
-      const tag = ev.target?.tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
-        setTimeout(() => {
-          if (state.pendingRender && !isUserEditingControl()) render({ force: true });
-        }, 50);
-      }
-    });
 
     loadAll({ forceRender: true });
 
     setInterval(() => {
       if (document.hidden) return;
       if (isOwnerMode && !state.ownerAuthed) return;
+      if (isEditingField()) return;
       loadAll();
     }, 3000);
 
     setInterval(() => {
       if (isOwnerMode && !state.ownerAuthed) return;
-      state.now = Date.now();
-      if (state.sessions.some(s => s.status === "ACTIVE")) render();
+      updateTimersInPlace();
     }, 1000);
   </script>
 </body>
