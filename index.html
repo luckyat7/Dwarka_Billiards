@@ -31,6 +31,7 @@
 <body>
   <div id="app" class="wrap"><div class="body"><div class="card muted">Connecting to Dwarka Billiards…</div></div></div>
   <script>
+    const API_BASE = "https://dwarka-billiards-api.azurewebsites.net/api/db";
     const params = new URLSearchParams(location.search);
     const isOwnerMode = params.get("owner") === "1";
     const qrTokenParam = params.get("t") || "qr-01";
@@ -64,7 +65,7 @@
     };
 
     async function apiPost(action, payload) {
-      const res = await fetch(`/api/db?action=${encodeURIComponent(action)}`, {
+      const res = await fetch(`${API_BASE}?action=${encodeURIComponent(action)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
@@ -76,7 +77,7 @@
 
     async function loadAll() {
       try {
-        const res = await fetch("/api/db?action=load", { cache: "no-store" });
+        const res = await fetch(`${API_BASE}?action=load`, { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to load");
         state.rateCards = data.rateCards || [];
