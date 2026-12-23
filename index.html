@@ -117,7 +117,7 @@
 </head>
 <body>
   <div id="app" class="wrap"><div class="body"><div class="card muted">Connecting to Dwarka Billiards…</div></div></div>
-<script>
+  <script>
     const API_BASE = "https://dwarka-billiards-api.azurewebsites.net/api/db";
     const params = new URLSearchParams(location.search);
     const isOwnerMode = params.get("owner") === "1";
@@ -205,8 +205,11 @@
         state.error = e.message || String(e);
       } finally {
         state.loading = false;
-        const typingPin = isOwnerMode && !state.ownerAuthed && document.activeElement?.id === "pinInput";
-        if (!typingPin) render();
+        const onPinScreen = isOwnerMode && !state.ownerAuthed;
+        const activePinInput = document.activeElement?.id === "pinInput";
+        if (!onPinScreen || (!activePinInput && !document.getElementById("pinInput"))) {
+          render();
+        }
       }
     }
 
@@ -298,7 +301,7 @@
               <h3>Owner Access</h3>
               <div class="muted">Enter your 4-digit counter PIN to manage tables, bills, and rates.</div>
             </div>
-            <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Enter PIN" autofocus required />
+            <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Enter PIN" autocomplete="off" required />
             ${state.pinError ? `<div class="err">${state.pinError}</div>` : ""}
             <button class="btn btn-green" type="submit">Unlock Dashboard</button>
           </form>
@@ -488,11 +491,11 @@
     }
 
     loadAll();
-  
+
     setInterval(() => {
       if (document.hidden) return;
       if (isOwnerMode && !state.ownerAuthed) return;
-  l    oadAll();
+      loadAll();
     }, 3000);
 
     setInterval(() => {
