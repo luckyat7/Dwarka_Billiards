@@ -349,8 +349,17 @@ module.exports = async function (context, req) {
       return;
     }
 
-    if (req.method === "POST" && action === "update_rate") {
+if (req.method === "POST" && action === "update_rate") {
       if (!requireOwner(context, req)) return;
+  
+      const { resources: openSessions } = await db.container("sessions").items
+        .query("SELECT VALUE COUNT(1) FROM c WHERE c.status != 'CLOSED_PAID'")
+        .fetchAll();
+      if ((openSessions[0] || 0) > 0) {
+        sendJson(context, 409, { error: "Cannot update rates while sessions are active" });
+        return;
+      }
+
       const hourly_rate = Number(body.hourly_rate);
       if (!Number.isFinite(hourly_rate) || hourly_rate <= 0 || hourly_rate > 10000) {
         sendJson(context, 400, { error: "Invalid hourly rate" });
