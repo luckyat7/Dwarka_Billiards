@@ -117,7 +117,7 @@
 </head>
 <body>
   <div id="app" class="wrap"><div class="body"><div class="card muted">Connecting to Dwarka Billiards…</div></div></div>
-  <script>
+<script>
     const API_BASE = "https://dwarka-billiards-api.azurewebsites.net/api/db";
     const params = new URLSearchParams(location.search);
     const isOwnerMode = params.get("owner") === "1";
@@ -128,6 +128,9 @@
     const state = {
       rateCards: [], menuItems: [], tables: [], sessions: [], sessionItems: [],
       ownerTab: "live",
+      ownerPin: sessionStorage.getItem("dwarka_owner_pin") || "",
+      ownerAuthed: false,
+      pinError: "",
       selectedSection: presetSection,
       selectedGameType: presetGame,
       tableLabelInput: qrTokenParam ? qrTokenParam.toUpperCase() : "",
@@ -142,14 +145,8 @@
       const p = x => String(x).padStart(2, "0");
       return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
     };
-    const fmtTime = iso => {
-      if (!iso) return "—";
-      return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    };
-    const fmtDate = iso => {
-      if (!iso) return "";
-      return new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" });
-    };
+    const fmtTime = iso => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
+    const fmtDate = iso => iso ? new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" }) : "";
     const getRate = (section, env, gameType) => {
       const c = state.rateCards.find(r => r.section === section && r.environment === env && r.game_type === gameType);
       return c ? Number(c.hourly_rate) : 0;
@@ -164,20 +161,37 @@
       return (billMins / 60) * Number(s.applied_hourly_rate || 0);
     };
 
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      if (isOwnerMode && state.ownerPin) h["x-owner-pin"] = state.ownerPin;
+      return h;
+    }
+
     async function apiPost(action, payload) {
       const res = await fetch(`${API_BASE}?action=${encodeURIComponent(action)}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
+      if (res.status === 401) {
+        state.ownerAuthed = false;
+        state.ownerPin = "";
+        sessionStorage.removeItem("dwarka_owner_pin");
+        state.pinError = data.error || "Incorrect PIN";
+        render();
+        throw new Error(state.pinError);
+      }
       if (!res.ok) throw new Error(data.error || "API error");
       return data;
     }
 
     async function loadAll() {
       try {
-        const res = await fetch(`${API_BASE}?action=load`, { cache: "no-store" });
+        const res = await fetch(`${API_BASE}?action=load`, {
+          cache: "no-store",
+          headers: authHeaders()
+        });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to load");
         state.rateCards = data.rateCards || [];
@@ -185,6 +199,7 @@
         state.tables = data.tables || [];
         state.sessions = data.sessions || [];
         state.sessionItems = data.sessionItems || [];
+        state.ownerAuthed = Boolean(data.isOwner);
         state.error = null;
       } catch (e) {
         state.error = e.message || String(e);
@@ -194,12 +209,36 @@
       }
     }
 
+    async function submitOwnerPin(ev) {
+      ev.preventDefault();
+      const input = document.getElementById("pinInput");
+      const pin = (input?.value || "").trim();
+      if (!pin) return;
+      state.ownerPin = pin;
+      state.pinError = "";
+      try {
+        await apiPost("verify_pin", {});
+        sessionStorage.setItem("dwarka_owner_pin", pin);
+        state.ownerAuthed = true;
+        await loadAll();
+      } catch (e) {
+        state.pinError = "Wrong PIN. Try again.";
+        render();
+      }
+    }
+
+    function lockOwner() {
+      sessionStorage.removeItem("dwarka_owner_pin");
+      state.ownerPin = "";
+      state.ownerAuthed = false;
+      render();
+    }
+
     async function requestStart(section, environment, game_type) {
       try {
         const doc = await apiPost("start_session", {
           table_label: state.tableLabelInput.trim() || (qrTokenParam ? qrTokenParam.toUpperCase() : "Table"),
-          section, environment, game_type,
-          applied_hourly_rate: getRate(section, environment, game_type)
+          section, environment, game_type
         });
         state.activeSessionId = doc.id;
         localStorage.setItem("dwarka_session_" + (qrTokenParam || "generic"), doc.id);
@@ -207,7 +246,7 @@
       } catch (e) { alert(e.message); }
     }
     async function requestEnd(id) {
-      await apiPost("update_session", { id, patch: { status: "END_REQUESTED", end_requested_at: new Date().toISOString() } });
+      await apiPost("request_end", { id });
       await loadAll();
     }
     function clearLocalSession() {
@@ -218,35 +257,18 @@
       state.tableLabelInput = qrTokenParam ? qrTokenParam.toUpperCase() : "";
       render();
     }
-    async function ownerApproveStart(id) {
-      await apiPost("update_session", { id, patch: { status: "ACTIVE", started_at: new Date().toISOString() } });
-      await loadAll();
-    }
+    async function ownerApproveStart(id) { await apiPost("approve_start", { id }); await loadAll(); }
     async function ownerSwitchTier(id, val) {
       const [s, environment, game_type] = val.split("|");
-      const section = Number(s);
-      await apiPost("update_session", { id, patch: { section, environment, game_type, applied_hourly_rate: getRate(section, environment, game_type) } });
+      await apiPost("switch_tier", { id, section: Number(s), environment, game_type });
       await loadAll();
     }
-    async function ownerAddItem(session_id, itemId) {
-      const m = state.menuItems.find(x => x.id === itemId);
-      if (!m) return;
-      await apiPost("add_item", { session_id, menu_item_id: m.id, item_name: m.name, unit_price: m.price });
+    async function ownerAddItem(session_id, menu_item_id) {
+      await apiPost("add_item", { session_id, menu_item_id });
       await loadAll();
     }
-    async function ownerEndSession(id) {
-      const s = state.sessions.find(x => x.id === id);
-      if (!s) return;
-      const ended_at = new Date().toISOString();
-      const table_fee = Math.round(calcTableFee(s, new Date(ended_at).getTime()));
-      const addon_fee = Math.round(sumAddons(id));
-      await apiPost("update_session", { id, patch: { status: "ENDED_UNPAID", ended_at, table_fee, addon_fee, total_fee: table_fee + addon_fee } });
-      await loadAll();
-    }
-    async function ownerMarkPaid(id) {
-      await apiPost("update_session", { id, patch: { status: "CLOSED_PAID" } });
-      await loadAll();
-    }
+    async function ownerEndSession(id) { await apiPost("end_session", { id }); await loadAll(); }
+    async function ownerMarkPaid(id) { await apiPost("mark_paid", { id }); await loadAll(); }
     async function updateRate(id, hourly_rate) { await apiPost("update_rate", { id, hourly_rate }); await loadAll(); }
     async function updateMenuPrice(id, price) { await apiPost("update_menu_price", { id, price }); await loadAll(); }
 
@@ -263,7 +285,22 @@
               <div class="sub">${subtitle}</div>
             </div>
           </div>
-          ${isOwnerMode ? `<span class="badge badge-live">Live</span>` : ""}
+          ${isOwnerMode && state.ownerAuthed ? `<button class="chip" onclick="lockOwner()">Lock</button>` : ""}
+        </div>`;
+    }
+
+    function ownerPinHtml() {
+      return `
+        <div class="body">
+          <form class="card" onsubmit="submitOwnerPin(event)" style="display:flex;flex-direction:column;gap:12px">
+            <div>
+              <h3>Owner Access</h3>
+              <div class="muted">Enter your 4-digit counter PIN to manage tables, bills, and rates.</div>
+            </div>
+            <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Enter PIN" autofocus required />
+            ${state.pinError ? `<div class="err">${state.pinError}</div>` : ""}
+            <button class="btn btn-green" type="submit">Unlock Dashboard</button>
+          </form>
         </div>`;
     }
 
@@ -281,14 +318,17 @@
           </div>`;
         }
         if (s.status === "ACTIVE" || s.status === "END_REQUESTED") {
-          const est = Math.round(calcTableFee(s, state.now));
+          const stopMs = (s.status === "END_REQUESTED" && s.end_requested_at)
+            ? new Date(s.end_requested_at).getTime()
+            : state.now;
+          const est = Math.round(calcTableFee(s, stopMs));
           return `<div class="body">
-            <div class="card card-live">
+            <div class="card ${s.status === "END_REQUESTED" ? "card-warn" : "card-live"}">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <span class="badge ${s.status === "END_REQUESTED" ? "badge-pending" : "badge-live"}">${s.status === "END_REQUESTED" ? "End Requested" : "Playing Live"}</span>
+                <span class="badge ${s.status === "END_REQUESTED" ? "badge-pending" : "badge-live"}">${s.status === "END_REQUESTED" ? "Timer Frozen" : "Playing Live"}</span>
                 <span class="muted">${s.table_label}</span>
               </div>
-              <div class="timer">${fmtDuration(state.now - new Date(s.started_at).getTime())}</div>
+              <div class="timer">${fmtDuration(stopMs - new Date(s.started_at).getTime())}</div>
               <div class="muted" style="text-align:center">Section ${s.section} · ${s.environment} · ${s.game_type} · ${rupee(s.applied_hourly_rate)}/hr</div>
             </div>
             <div class="card">
@@ -298,7 +338,7 @@
             </div>
             ${s.status === "ACTIVE"
               ? `<button class="btn btn-red" onclick="requestEnd('${s.id}')">Request End Session</button>`
-              : `<div class="card muted" style="text-align:center">End request sent. Waiting for counter to finalize your bill.</div>`}
+              : `<div class="card muted" style="text-align:center">Timer frozen at ${fmtTime(s.end_requested_at)}. Waiting for counter to finalize your bill.</div>`}
           </div>`;
         }
         if (s.status === "ENDED_UNPAID") {
@@ -359,6 +399,8 @@
     }
 
     function ownerHtml() {
+      if (!state.ownerAuthed) return ownerPinHtml();
+
       const liveSessions = state.sessions.filter(s => s.status !== "CLOSED_PAID");
       const paidSessions = state.sessions
         .filter(s => s.status === "CLOSED_PAID")
@@ -410,14 +452,17 @@
         const addons = getAddons(s.id), addonTotal = sumAddons(s.id);
         const isUnpaid = s.status === "ENDED_UNPAID";
         const isRunning = s.status === "ACTIVE" || s.status === "END_REQUESTED";
-        const total = isUnpaid ? Number(s.total_fee) : Math.round(calcTableFee(s, state.now)) + addonTotal;
+        const stopMs = (s.status === "END_REQUESTED" && s.end_requested_at)
+          ? new Date(s.end_requested_at).getTime()
+          : state.now;
+        const total = isUnpaid ? Number(s.total_fee) : Math.round(calcTableFee(s, stopMs)) + addonTotal;
         const badgeCls = s.status === "ACTIVE" ? "badge-live" : (isUnpaid ? "badge-unpaid" : "badge-pending");
-        const timerText = isRunning && s.started_at ? fmtDuration(state.now - new Date(s.started_at).getTime()) : "";
+        const timerText = isRunning && s.started_at ? fmtDuration(stopMs - new Date(s.started_at).getTime()) : "";
         return `<div class="card ${s.status === "ACTIVE" ? "card-live" : "card-warn"}" style="display:flex;flex-direction:column;gap:8px">
           <div class="row">
             <div>
               <strong>${s.table_label || "Table"}</strong> <span class="badge ${badgeCls}">${s.status.replaceAll("_"," ")}</span>
-              <div class="muted">S${s.section} · ${s.environment} · ${s.game_type}</div>
+              <div class="muted">S${s.section} · ${s.environment} · ${s.game_type}${s.status === "END_REQUESTED" ? ` · Frozen ${fmtTime(s.end_requested_at)}` : ""}</div>
             </div>
             <div style="text-align:right">
               <strong style="font-size:18px">${rupee(total)}</strong>
@@ -443,7 +488,7 @@
 
     loadAll();
     setInterval(() => { if (!document.hidden) loadAll(); }, 3000);
-    setInterval(() => { state.now = Date.now(); if (state.sessions.some(s => s.status === "ACTIVE" || s.status === "END_REQUESTED")) render(); }, 1000);
+    setInterval(() => { state.now = Date.now(); if (state.sessions.some(s => s.status === "ACTIVE")) render(); }, 1000);
   </script>
 </body>
 </html>
